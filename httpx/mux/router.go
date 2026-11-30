@@ -28,24 +28,38 @@ var anyMethods = [...]string{
 
 // Router wraps http.ServeMux with a middleware chain.
 type Router struct {
-	mux        *http.ServeMux
-	middleware []Middleware
+	mux           *http.ServeMux
+	middleware    []Middleware
+	globalHandler http.Handler
 }
 
 // New creates an empty router.
 func New() *Router {
+	mux := http.NewServeMux()
 	return &Router{
-		mux: http.NewServeMux(),
+		mux:           mux,
+		globalHandler: mux,
 	}
 }
 
 // Use appends global middleware.
 //
-// Middleware is applied in registration order,
-// so the first middleware is the outermost.
+// Each call that adds middleware rebuilds the entire global chain. The first
+// registered middleware is the outermost. Requests share the resulting handler
+// until the next rebuild.
+//
+// Call Use during setup or between requests. Calls to Use must be serialized
+// and must not overlap calls to ServeHTTP.
 func (r *Router) Use(middleware ...Middleware) {
+	if len(middleware) == 0 {
+		return
+	}
 	validateMiddlewares(middleware)
-	r.middleware = append(r.middleware, middleware...)
+
+	chain := append(r.middleware, middleware...)
+	handler := applyMiddleware(r.mux, chain)
+	r.middleware = chain
+	r.globalHandler = handler
 }
 
 // Group creates a route group with the given path prefix.
@@ -126,10 +140,9 @@ func (r *Router) Mux() *http.ServeMux {
 	return r.mux
 }
 
-// ServeHTTP applies the global middleware chain to the mux.
+// ServeHTTP serves the request through the global middleware chain.
 func (r *Router) ServeHTTP(w http.ResponseWriter, request *http.Request) {
-	handler := applyMiddleware(r.mux, r.middleware)
-	handler.ServeHTTP(w, request)
+	r.globalHandler.ServeHTTP(w, request)
 }
 
 // Group represents a group of routes sharing a common path prefix
@@ -391,93 +404,28 @@ func validateMiddlewares(middleware []Middleware) {
 // The first function is the outermost. With no functions, it returns an
 // identity middleware. It panics if any function is nil.
 //
-// For [Router.Use], prefer adapting consecutive functions together, as in
-// r.Use(AdaptMiddlewareFunc(first, second)). The router wraps global middleware
-// per request, and the batch builds its continuations as the request advances.
-//
-// For group and per-route middleware, prefer passing each function as a
-// separate Middleware, as in g.Use(AdaptMiddlewareFunc(first),
-// AdaptMiddlewareFunc(second)). The route builds the chain at registration time
-// so later requests can reuse the continuations.
+// The chain is built when the middleware wraps its next handler and reused
+// each time the resulting handler serves a request.
 func AdaptMiddlewareFunc(middlewares ...MiddlewareFunc) Middleware {
 	for _, middleware := range middlewares {
 		if middleware == nil {
 			panic("router: nil middleware")
 		}
 	}
-	chain := chainMiddlewareFunc(slices.Clone(middlewares)...)
+	middlewares = slices.Clone(middlewares)
 	return func(next http.Handler) http.Handler {
-		if chain == nil {
+		if len(middlewares) == 0 {
 			return next
 		}
-		nextFunc := next.ServeHTTP
-		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			handle(chain, w, r, nextFunc)
-		})
-	}
-}
 
-// chainMiddlewareFunc combines multiple Middleware functions into a single Middleware.
-// If no middlewares are provided, returns nil.
-// If one middleware is provided, returns that middleware.
-// If multiple middlewares are provided, returns a middleware that executes them in chain.
-//
-// Parameters:
-//
-//	middlewares - variadic list of Middleware functions to chain together
-//
-// Returns:
-//
-//	Middleware - a single middleware function representing the entire chain
-func chainMiddlewareFunc(middlewares ...MiddlewareFunc) MiddlewareFunc {
-	var mdw MiddlewareFunc
-	if len(middlewares) == 0 {
-		mdw = nil
-	} else if len(middlewares) == 1 {
-		mdw = middlewares[0]
-	} else {
-		mdw = func(response http.ResponseWriter, request *http.Request, invoker http.HandlerFunc) {
-			middlewares[0](response, request, getHandlerFunc(middlewares, 0, invoker))
+		invoker := http.HandlerFunc(next.ServeHTTP)
+		for i := len(middlewares) - 1; i >= 0; i-- {
+			middleware := middlewares[i]
+			nextInvoker := invoker
+			invoker = func(w http.ResponseWriter, r *http.Request) {
+				middleware(w, r, nextInvoker)
+			}
 		}
+		return invoker
 	}
-	return mdw
-}
-
-// getHandlerFunc recursively builds the invoker chain for executing middlewares in sequence.
-//
-// Parameters:
-//
-//	interceptors   - slice of Middleware functions to be executed
-//	curr           - current index in the interceptors slice
-//	finalInvoker   - the final handler function to be executed after all middlewares
-//
-// Returns:
-//
-//	http.HandlerFunc - a handler function that continues the middleware chain
-func getHandlerFunc(interceptors []MiddlewareFunc, curr int, finalInvoker http.HandlerFunc) http.HandlerFunc {
-	if curr == len(interceptors)-1 {
-		return finalInvoker
-	}
-	return func(response http.ResponseWriter, request *http.Request) {
-		interceptors[curr+1](response, request, getHandlerFunc(interceptors, curr+1, finalInvoker))
-	}
-}
-
-// handle wraps a Middleware and a final handler function into an http.Handler.
-// If the middleware is nil, directly calls the final handler.
-// Otherwise, executes the middleware chain ending with the final handler.
-//
-// Parameters:
-//
-//	middleware - Middleware function to execute (can be nil)
-//	handle - http.HandlerFunc representing the final handler
-//	response - http.ResponseWriter to write the HTTP response
-//	request - *http.Request representing the incoming HTTP request
-//	routeInfo - *goose.RouteInfo representing the route information
-func handle(middleware MiddlewareFunc, response http.ResponseWriter, request *http.Request, invoke http.HandlerFunc) {
-	if middleware == nil {
-		invoke(response, request)
-		return
-	}
-	middleware(response, request, invoke)
 }

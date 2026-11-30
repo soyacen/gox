@@ -24,27 +24,23 @@ func TestRouterMiddlewareOrderAndRoutes(t *testing.T) {
 	r.Handle("POST /test", http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
 		w.WriteHeader(http.StatusCreated)
 	}))
+	r.Handle("GET /redirect/", testHandler())
 
-	recorder := httptest.NewRecorder()
-	r.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/test", nil))
-	if recorder.Code != http.StatusCreated {
-		t.Fatalf("status = %d", recorder.Code)
-	}
-	values := recorder.Header().Values("X-Order")
-	if len(values) != 2 || values[0] != "first" || values[1] != "second" {
-		t.Fatalf("middleware order = %v", values)
-	}
-
-	recorder = httptest.NewRecorder()
-	r.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/test", nil))
-	if recorder.Code != http.StatusMethodNotAllowed {
-		t.Fatalf("GET status = %d, want 405", recorder.Code)
-	}
-
-	recorder = httptest.NewRecorder()
-	r.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/missing", nil))
-	if recorder.Code != http.StatusNotFound {
-		t.Fatalf("missing route status = %d, want 404", recorder.Code)
+	for _, tc := range []struct {
+		method string
+		path   string
+		status int
+	}{
+		{http.MethodPost, "/test", http.StatusCreated},
+		{http.MethodGet, "/test", http.StatusMethodNotAllowed},
+		{http.MethodPost, "/missing", http.StatusNotFound},
+		{http.MethodGet, "/redirect", http.StatusTemporaryRedirect},
+	} {
+		t.Run(tc.method+" "+tc.path, func(t *testing.T) {
+			recorder := performRequest(r, tc.method, tc.path)
+			assertStatus(t, recorder, tc.status)
+			assertTrace(t, recorder.Header().Values("X-Order"), []string{"first", "second"})
+		})
 	}
 }
 
@@ -455,6 +451,61 @@ func TestRouterUseMiddlewareOrder(t *testing.T) {
 		"second:after",
 		"first:after",
 	})
+}
+
+func TestRouterUseBuildsAndReusesGlobalChain(t *testing.T) {
+	r := New()
+	r.Handle("GET /users", testHandler())
+
+	var trace []string
+	first := traceMiddleware("first", &trace)
+	builds := 0
+	r.Use(func(next http.Handler) http.Handler {
+		builds++
+		return first(next)
+	})
+	if builds != 1 {
+		t.Fatalf("first Use built middleware %d times, want 1", builds)
+	}
+	assertStatus(t, performRequest(r, http.MethodGet, "/users"), http.StatusNoContent)
+	assertTrace(t, trace, []string{"first:before", "first:after"})
+	r.Use()
+	if builds != 1 {
+		t.Fatalf("request and empty Use changed build count to %d, want 1", builds)
+	}
+
+	r.Use(traceMiddleware("second", &trace))
+	if builds != 2 {
+		t.Fatalf("second Use changed build count to %d, want 2", builds)
+	}
+	for range 2 {
+		trace = nil
+		assertStatus(t, performRequest(r, http.MethodGet, "/users"), http.StatusNoContent)
+		assertTrace(t, trace, []string{"first:before", "second:before", "second:after", "first:after"})
+	}
+	if builds != 2 {
+		t.Fatalf("requests changed build count to %d, want 2", builds)
+	}
+}
+
+func TestRouterUseKeepsGlobalChainAfterFactoryPanic(t *testing.T) {
+	r := New()
+	r.Handle("GET /users", testHandler())
+
+	var trace []string
+	r.Use(traceMiddleware("first", &trace))
+	assertPanics(t, func() {
+		r.Use(func(http.Handler) http.Handler {
+			panic("middleware factory failed")
+		})
+	})
+	assertStatus(t, performRequest(r, http.MethodGet, "/users"), http.StatusNoContent)
+	assertTrace(t, trace, []string{"first:before", "first:after"})
+
+	trace = nil
+	r.Use(traceMiddleware("second", &trace))
+	assertStatus(t, performRequest(r, http.MethodGet, "/users"), http.StatusNoContent)
+	assertTrace(t, trace, []string{"first:before", "second:before", "second:after", "first:after"})
 }
 
 func TestRouterUseMiddlewareOnNotFound(t *testing.T) {
